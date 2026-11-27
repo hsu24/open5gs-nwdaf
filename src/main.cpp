@@ -3,6 +3,7 @@
 #include "nwdaf_analytics.hpp"
 #include "nwdaf_server.hpp"
 #include "nwdaf_subscription.hpp"
+#include "nwdaf_sbi_client.hpp"
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
@@ -93,18 +94,11 @@ static void setupLogging(const NwdafConfig& cfg) {
     spdlog::set_default_logger(logger);
 }
 
-static std::unique_ptr<httplib::Client> createHttpClient(const std::string& uri) {
-#ifdef NWDAF_USE_TLS
-    if (uri.find("https://") == 0) {
-        auto cli = std::make_unique<httplib::Client>(uri);
-        cli->enable_server_certificate_verification(false);
-        cli->set_connection_timeout(3, 0);
-        return cli;
-    }
-#endif
-    auto cli = std::make_unique<httplib::Client>(uri);
-    cli->set_connection_timeout(3, 0);
-    return cli;
+// Open5GS NRF (nghttp2) only accepts HTTP/2; cpp-httplib is HTTP/1.1-only and
+// causes "-903: Received bad client magic byte string" on the NRF side.
+// Use the libcurl-based HTTP/2 client (h2c prior knowledge / h2 over TLS).
+static std::unique_ptr<SbiHttp2Client> createHttpClient(const std::string& uri) {
+    return std::make_unique<SbiHttp2Client>(uri, 3, 10);
 }
 
 static bool registerWithNrf(const NwdafConfig& cfg) {
@@ -176,6 +170,8 @@ int main(int argc, char* argv[]) {
 #endif
     NwdafSubscriptionStore subs(sub_backend);
     NwdafServer           server(engine, subs, config);
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
 
     g_server_ptr    = &server;
     g_collector_ptr = &collector;
@@ -269,6 +265,7 @@ int main(int argc, char* argv[]) {
     sd_notify(0, "STOPPING=1");
 #endif
 
+    curl_global_cleanup();
     spdlog::info("NWDAF stopped");
     return 0;
 }

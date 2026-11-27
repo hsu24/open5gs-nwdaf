@@ -39,6 +39,11 @@ FetchContent_Declare(json
     URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz)
 FetchContent_MakeAvailable(json)
 
+# libcurl — HTTP/2 (h2c prior-knowledge) client for SBI towards Open5GS NRF.
+# Open5GS SBI servers are nghttp2-based and reject HTTP/1.1; cpp-httplib has
+# no HTTP/2 client. Needs a libcurl built with nghttp2 (libcurl4-openssl-dev).
+find_package(CURL REQUIRED)
+
 # yaml-cpp
 find_package(yaml-cpp QUIET)
 if(NOT yaml-cpp_FOUND)
@@ -124,6 +129,7 @@ target_link_libraries(nwdaf_lib PUBLIC
     nlohmann_json::nlohmann_json
     yaml-cpp
     spdlog::spdlog
+    CURL::libcurl
 )
 
 if(NWDAF_USE_SD_JOURNAL)

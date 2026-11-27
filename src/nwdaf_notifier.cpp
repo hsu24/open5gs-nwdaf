@@ -1,6 +1,6 @@
 #include "nwdaf_notifier.hpp"
 #include <spdlog/spdlog.h>
-#include <httplib.h>
+#include "nwdaf_sbi_client.hpp"
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <ctime>
@@ -100,9 +100,10 @@ void NwdafNotifier::deliver(const Subscription& sub) {
 
     auto [base, path] = splitUrl(sub.notif_uri);
     try {
-        httplib::Client cli(base);
-        cli.set_connection_timeout(3);
-        cli.set_read_timeout(5);
+        // SBI notifications use HTTP/2 (TS 29.500); Open5GS NF consumers are
+        // nghttp2-based and reject HTTP/1.1. Fall back to HTTP/1.1 for plain
+        // webhook receivers that don't support h2c.
+        SbiHttp2Client cli(base, 3, 5, /*allow_http1_fallback=*/true);
         auto res = cli.Post(path, body.dump(), "application/json");
 
         if (res && res->status >= 200 && res->status < 300) {

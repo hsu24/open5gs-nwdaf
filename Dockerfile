@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     pkg-config \
     libssl-dev \
+    libcurl4-openssl-dev \
     libsystemd-dev \
     libsqlite3-dev \
     git \
@@ -38,6 +39,7 @@ FROM ubuntu:22.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 \
+    libcurl4 \
     libsystemd0 \
     libsqlite3-0 \
     && rm -rf /var/lib/apt/lists/*

@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake git pkg-config ca-certificates \
+            build-essential cmake git pkg-config ca-certificates libcurl4-openssl-dev \
             ${{ matrix.apt_optional }}
 
       - name: Configure
@@ -87,7 +87,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential git pkg-config ca-certificates \
+            build-essential git pkg-config ca-certificates libcurl4-openssl-dev \
             python3 python3-pip \
             ${{ matrix.apt_optional }}
           # Focal ships CMake 3.16; the project requires >= 3.22 — install a newer one via pip.
