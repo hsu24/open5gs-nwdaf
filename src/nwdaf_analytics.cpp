@@ -439,6 +439,45 @@ json NwdafAnalyticsEngine::abnormalBehaviour(const std::string& supi,
         };
     }
 
+    // Control-Plane 1s/5s sliding window detection (runs before user-plane quality gates)
+    auto cp = collector_.getControlPlaneWindowStats();
+    bool cp_flood_burst = (cp.log_rate_1s > 40) || (cp.cp_sig_rate_5s > 15.0);
+    bool cp_high_fail   = (cp.reg_fail_sum_5s > 10) && (cp.reg_fail_ratio_5s > 0.5);
+    bool cp_amf_restart = (!cp.amf_alive) || cp.pid_restarted_in_window;
+
+    if (cp_flood_burst || cp_high_fail || cp_amf_restart) {
+        auto hist_now = filterByWindow(collector_.getThroughputHistory(360), start_ts, end_ts);
+        std::string cp_reason = (cp_flood_burst || cp_high_fail)
+                                ? "CONTROL_PLANE_REG_FLOOD"
+                                : "CONTROL_PLANE_AMF_RESTART";
+        int cp_conf = 95;
+        if (cp_flood_burst || cp_high_fail) {
+            int bonus = (cp.log_rate_1s > 40) ? (cp.log_rate_1s - 40) / 3 : 5;
+            cp_conf = std::min(100, std::max(85, 85 + bonus));
+        }
+
+        return {
+            {"analyticsId",     "ABNORMAL_BEHAVIOUR"},
+            {"ts",              nowISO()},
+            {"anomalyDetected", true},
+            {"anomalyType",     cp_reason},
+            {"reason",          cp_reason},
+            {"dataPoints",      static_cast<int>(hist_now.size())},
+            {"confidence",      cp_conf},
+            {"controlPlaneMetrics", {
+                {"windowSamples",        cp.window_samples},
+                {"logRate1s",            cp.log_rate_1s},
+                {"logRate5s",            cp.log_rate_5s},
+                {"cpSigRate5s",          cp.cp_sig_rate_5s},
+                {"regFailSum5s",         cp.reg_fail_sum_5s},
+                {"regFailRatio5s",       cp.reg_fail_ratio_5s},
+                {"amfPid",               cp.current_amf_pid},
+                {"amfAlive",             cp.amf_alive},
+                {"pidRestartedInWindow", cp.pid_restarted_in_window}
+            }}
+        };
+    }
+
     auto hist = filterByWindow(collector_.getThroughputHistory(360), start_ts, end_ts);
     int n = (int)hist.size();
 

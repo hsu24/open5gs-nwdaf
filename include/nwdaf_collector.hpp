@@ -59,6 +59,29 @@ struct NfMetric {
     std::string load_label;
 };
 
+struct CpWindowSample {
+    std::chrono::steady_clock::time_point ts;
+    int  new_logs       = 0;
+    int  cp_sig_count   = 0;
+    int  reg_fail_count = 0;
+    int  amf_pid        = -1;
+    bool amf_alive      = true;
+    bool pid_changed    = false;
+};
+
+struct CpWindowStats {
+    int    window_samples          = 0;
+    int    log_rate_1s             = 0;
+    double log_rate_5s             = 0.0;
+    int    cp_sig_sum_5s           = 0;
+    double cp_sig_rate_5s          = 0.0;
+    int    reg_fail_sum_5s         = 0;
+    double reg_fail_ratio_5s       = 0.0;
+    int    current_amf_pid         = -1;
+    bool   amf_alive               = true;
+    bool   pid_restarted_in_window = false;
+};
+
 class NwdafCollector {
 public:
     explicit NwdafCollector(const NwdafConfig& config);
@@ -89,6 +112,9 @@ public:
 
     // ARCH-04: stateful PDU session count (survives log rotation / service restart)
     int getActivePduSessionCount() const;
+
+    // Control-plane 1s sliding window stats (for registration flood detection)
+    CpWindowStats getControlPlaneWindowStats() const;
 
 protected:
     virtual std::vector<std::string> readJournalLines(const std::string& unit, int n);
@@ -145,6 +171,12 @@ private:
     std::thread        bg_thread_;
     std::atomic<bool>  running_{false};
     void               bgLoop();
+
+    mutable std::mutex         cp_mutex_;
+    std::deque<CpWindowSample> cp_window_;
+    std::thread                cp_thread_;
+    void                       cpMonitorLoop();
+    int                        findProcessPid(const std::string& comm_name) const;
 
     void initMongo();
 

@@ -10,6 +10,12 @@
 #include <algorithm>
 #include <unistd.h>
 #include <climits>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <dirent.h>
+#include <cctype>
 
 #ifdef NWDAF_HAS_SQLITE
 #include <sqlite3.h>
@@ -546,11 +552,13 @@ void NwdafCollector::startBackgroundCollection() {
     // immediately after a restart.
     warmFromHistoryDb();
     bg_thread_ = std::thread(&NwdafCollector::bgLoop, this);
+    cp_thread_ = std::thread(&NwdafCollector::cpMonitorLoop, this);
 }
 
 void NwdafCollector::stopBackgroundCollection() {
     running_ = false;
     if (bg_thread_.joinable()) bg_thread_.join();
+    if (cp_thread_.joinable()) cp_thread_.join();
 }
 
 void NwdafCollector::appendThroughputSample(const ThroughputSample& s) {
@@ -685,4 +693,170 @@ std::vector<ThroughputSample> NwdafCollector::getThroughputHistory(int n) const 
 std::vector<NfMetric> NwdafCollector::getCachedNfMetrics() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return nf_metrics_;
+}
+
+int NwdafCollector::findProcessPid(const std::string& comm_name) const {
+    DIR* dir = opendir("/proc");
+    if (!dir) return -1;
+    int found_pid = -1;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (!std::isdigit(static_cast<unsigned char>(ent->d_name[0]))) continue;
+        std::string comm_path = std::string("/proc/") + ent->d_name + "/comm";
+        std::ifstream f(comm_path);
+        std::string name;
+        if (f && std::getline(f, name)) {
+            if (!name.empty() && name.back() == '\n') name.pop_back();
+            if (name == comm_name) {
+                found_pid = std::atoi(ent->d_name);
+                break;
+            }
+        }
+    }
+    closedir(dir);
+    return found_pid;
+}
+
+void NwdafCollector::cpMonitorLoop() {
+    auto it = config_.nf_service_names.find("AMF");
+    std::string unit_suffix = (it != config_.nf_service_names.end()) ? it->second : "amfd";
+    std::string service_unit = "open5gs-" + unit_suffix;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        spdlog::error("cpMonitorLoop: pipe() failed");
+        return;
+    }
+
+    pid_t child_pid = fork();
+    if (child_pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(pipefd[1]);
+        execlp("journalctl", "journalctl",
+               "-u", service_unit.c_str(),
+               "-f", "-n", "0", "--no-pager", "-o", "cat",
+               static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    close(pipefd[1]);
+    if (child_pid < 0) {
+        close(pipefd[0]);
+        spdlog::error("cpMonitorLoop: fork() failed");
+        return;
+    }
+
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+
+    std::string pending;
+    int cur_logs = 0, cur_sig = 0, cur_fail = 0;
+    int last_valid_pid = findProcessPid(service_unit);
+    auto win_start = std::chrono::steady_clock::now();
+
+    auto classify_line = [&](const std::string& line) {
+        if (line.empty()) return;
+        ++cur_logs;
+        if (line.find("Registration") != std::string::npos ||
+            line.find("registration") != std::string::npos ||
+            line.find("Deregistration") != std::string::npos ||
+            line.find("deregistration") != std::string::npos ||
+            line.find("InitialUEMessage") != std::string::npos ||
+            line.find("Initial UE") != std::string::npos) {
+            ++cur_sig;
+        }
+        if (line.find("reject") != std::string::npos ||
+            line.find("Reject") != std::string::npos ||
+            line.find("fail") != std::string::npos ||
+            line.find("Fail") != std::string::npos ||
+            line.find("Cannot find") != std::string::npos ||
+            line.find("ERROR") != std::string::npos ||
+            line.find("WARNING") != std::string::npos) {
+            ++cur_fail;
+        }
+    };
+
+    char buf[4096];
+    struct pollfd pfd{pipefd[0], POLLIN, 0};
+
+    while (running_) {
+        int ret = poll(&pfd, 1, 100);
+        if (ret > 0 && (pfd.revents & POLLIN)) {
+            ssize_t nread = read(pipefd[0], buf, sizeof(buf));
+            if (nread > 0) {
+                pending.append(buf, static_cast<size_t>(nread));
+                size_t pos = 0;
+                while ((pos = pending.find('\n')) != std::string::npos) {
+                    classify_line(pending.substr(0, pos));
+                    pending.erase(0, pos + 1);
+                }
+            }
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - win_start).count() >= 1000) {
+            int pid = findProcessPid(service_unit);
+            bool alive = (pid > 0);
+            bool changed = (alive && last_valid_pid > 0 && pid != last_valid_pid);
+            if (alive) last_valid_pid = pid;
+
+            CpWindowSample s;
+            s.ts             = now;
+            s.new_logs       = cur_logs;
+            s.cp_sig_count   = cur_sig;
+            s.reg_fail_count = cur_fail;
+            s.amf_pid        = pid;
+            s.amf_alive      = alive;
+            s.pid_changed    = changed;
+
+            {
+                std::lock_guard<std::mutex> lk(cp_mutex_);
+                cp_window_.push_back(s);
+                while (cp_window_.size() > 5) cp_window_.pop_front();
+            }
+
+            cur_logs = 0;
+            cur_sig  = 0;
+            cur_fail = 0;
+            win_start = now;
+        }
+    }
+
+    close(pipefd[0]);
+    kill(child_pid, SIGTERM);
+    waitpid(child_pid, nullptr, 0);
+}
+
+CpWindowStats NwdafCollector::getControlPlaneWindowStats() const {
+    std::lock_guard<std::mutex> lk(cp_mutex_);
+    CpWindowStats st;
+    if (cp_window_.empty()) return st;
+
+    st.window_samples  = static_cast<int>(cp_window_.size());
+    st.log_rate_1s     = cp_window_.back().new_logs;
+    st.current_amf_pid = cp_window_.back().amf_pid;
+    st.amf_alive       = cp_window_.back().amf_alive;
+
+    int sum_logs = 0, sum_sig = 0, sum_fail = 0;
+    bool any_restart = false;
+    for (const auto& s : cp_window_) {
+        sum_logs += s.new_logs;
+        sum_sig  += s.cp_sig_count;
+        sum_fail += s.reg_fail_count;
+        if (s.pid_changed) any_restart = true;
+    }
+
+    st.log_rate_5s             = static_cast<double>(sum_logs) / st.window_samples;
+    st.cp_sig_sum_5s           = sum_sig;
+    st.cp_sig_rate_5s          = static_cast<double>(sum_sig) / st.window_samples;
+    st.reg_fail_sum_5s         = sum_fail;
+    int denom                  = std::max(sum_sig, sum_fail);
+    st.reg_fail_ratio_5s       = (denom > 0) ? (static_cast<double>(sum_fail) / denom) : 0.0;
+    st.pid_restarted_in_window = any_restart;
+    return st;
 }
