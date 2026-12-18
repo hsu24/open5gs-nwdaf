@@ -759,6 +759,12 @@ void NwdafCollector::cpMonitorLoop() {
     int last_valid_pid = findProcessPid(service_unit);
     auto win_start = std::chrono::steady_clock::now();
 
+    // Track previous CPU ticks locally for thread-safe 1s CPU% delta calculation
+    int prev_cpu_pid = -1;
+    long prev_cpu_ticks = -1;
+    long clk_tck = sysconf(_SC_CLK_TCK);
+    if (clk_tck <= 0) clk_tck = 100;
+
     auto classify_line = [&](const std::string& line) {
         if (line.empty()) return;
         ++cur_logs;
@@ -800,10 +806,32 @@ void NwdafCollector::cpMonitorLoop() {
 
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - win_start).count() >= 1000) {
+            double elapsed_s = std::chrono::duration<double>(now - win_start).count();
             int pid = findProcessPid(service_unit);
             bool alive = (pid > 0);
             bool changed = (alive && last_valid_pid > 0 && pid != last_valid_pid);
             if (alive) last_valid_pid = pid;
+
+            // Compute 1s AMF CPU% and RSS (MB) from /proc
+            double cpu_pct = 0.0;
+            double rss_mb  = 0.0;
+            if (alive) {
+                auto [utime, stime] = readProcStat(pid);
+                long cur_ticks = utime + stime;
+                rss_mb = static_cast<double>(readProcMemKb(pid)) / 1024.0;
+
+                // Only compute delta for the same PID to avoid spikes across restarts
+                if (pid == prev_cpu_pid && prev_cpu_ticks >= 0 &&
+                    cur_ticks >= prev_cpu_ticks && elapsed_s > 0.01) {
+                    cpu_pct = 100.0 * static_cast<double>(cur_ticks - prev_cpu_ticks) /
+                              (elapsed_s * static_cast<double>(clk_tck));
+                }
+                prev_cpu_pid   = pid;
+                prev_cpu_ticks = cur_ticks;
+            } else {
+                prev_cpu_pid   = -1;
+                prev_cpu_ticks = -1;
+            }
 
             CpWindowSample s;
             s.ts             = now;
@@ -813,6 +841,8 @@ void NwdafCollector::cpMonitorLoop() {
             s.amf_pid        = pid;
             s.amf_alive      = alive;
             s.pid_changed    = changed;
+            s.amf_cpu_pct    = cpu_pct;
+            s.amf_rss_mb     = rss_mb;
 
             {
                 std::lock_guard<std::mutex> lk(cp_mutex_);
@@ -841,13 +871,21 @@ CpWindowStats NwdafCollector::getControlPlaneWindowStats() const {
     st.log_rate_1s     = cp_window_.back().new_logs;
     st.current_amf_pid = cp_window_.back().amf_pid;
     st.amf_alive       = cp_window_.back().amf_alive;
+    st.amf_rss_mb      = cp_window_.back().amf_rss_mb;
 
     int sum_logs = 0, sum_sig = 0, sum_fail = 0;
+    double sum_cpu = 0.0;
+    double first_rss = -1.0;
     bool any_restart = false;
     for (const auto& s : cp_window_) {
         sum_logs += s.new_logs;
         sum_sig  += s.cp_sig_count;
         sum_fail += s.reg_fail_count;
+        sum_cpu  += s.amf_cpu_pct;
+        // Record the earliest positive RSS in the window to measure 5s growth
+        if (s.amf_rss_mb > 0.0 && first_rss < 0.0) {
+            first_rss = s.amf_rss_mb;
+        }
         if (s.pid_changed) any_restart = true;
     }
 
@@ -858,5 +896,8 @@ CpWindowStats NwdafCollector::getControlPlaneWindowStats() const {
     int denom                  = std::max(sum_sig, sum_fail);
     st.reg_fail_ratio_5s       = (denom > 0) ? (static_cast<double>(sum_fail) / denom) : 0.0;
     st.pid_restarted_in_window = any_restart;
+    st.amf_cpu_pct_5s          = sum_cpu / st.window_samples;
+    st.amf_rss_delta_5s        = (first_rss > 0.0 && st.amf_rss_mb > 0.0)
+                                 ? (st.amf_rss_mb - first_rss) : 0.0;
     return st;
 }

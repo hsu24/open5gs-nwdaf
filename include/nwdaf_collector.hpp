@@ -67,6 +67,8 @@ struct CpWindowSample {
     int  amf_pid        = -1;
     bool amf_alive      = true;
     bool pid_changed    = false;
+    double amf_cpu_pct = 0.0;
+    double amf_rss_mb  = 0.0;
 };
 
 struct CpWindowStats {
@@ -80,6 +82,9 @@ struct CpWindowStats {
     int    current_amf_pid         = -1;
     bool   amf_alive               = true;
     bool   pid_restarted_in_window = false;
+    double amf_cpu_pct_5s   = 0.0;
+    double amf_rss_mb       = 0.0;
+    double amf_rss_delta_5s = 0.0;
 };
 
 class NwdafCollector {
